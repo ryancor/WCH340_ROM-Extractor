@@ -1,8 +1,7 @@
-import sys
 import idaapi
 from idaapi import *
 
-# For Version 7
+# For IDA Version 7+ (Python 3)
 from ida_bytes import *
 from ida_ua import *
 from ida_idp import *
@@ -17,276 +16,167 @@ from ida_name import *
 from ida_netnode import *
 from ida_xref import *
 from ida_idaapi import *
-import ida_frame
-import idc
 
 
 # ----------------------------------------------------------------------
-# Auxiliary functions bits and sign manupilation
+# Auxiliary bit manipulation functions
 #
 
-# Extract bitfield occupying bits high..low from val (inclusive, start from 0)
 def BITS(val, high, low):
+    """Extract bitfield occupying bits high..low from val (inclusive, 0-based)."""
     return (val >> low) & ((1 << (high - low + 1)) - 1)
 
 
-# Extract one bit
 def BIT(val, bit):
+    """Extract one bit."""
     return (val >> bit) & 1
 
 
-# Aign extend b low bits in x from "Bit Twiddling Hacks"
 def SIGNEXT(x, b):
+    """Sign-extend b low bits in x."""
     m = 1 << (b - 1)
     x = x & ((1 << b) - 1)
     return (x ^ m) - m
 
 
+def read_code_word(ea):
+    """Read a 16-bit code word (compatible with IDA 7/8/9)."""
+    if 'get_wide_word' in globals():
+        return get_wide_word(ea)
+    return get_16bit(ea)
+
+
 # ----------------------------------------------------------------------
-# IDP specific information
+# WCH-RISC8A (CH340) Special Function Register names (0x00..0x1F)
 #
+
+SFR_NAMES = {
+    0x00: "INDF",
+    0x02: "PCL",
+    0x03: "STATUS",
+    0x04: "FSR",
+    0x05: "PORTA",
+    0x06: "PORTB",
+    0x07: "PORTC",
+    0x08: "OPT_STRAP",
+    0x0B: "INTCON",
+    0x0C: "PIR1",
+    0x0F: "TMR0",
+    0x12: "UART_PRE",
+    0x13: "UART_DIV",
+    0x15: "TRISA",
+    0x18: "UART_LCR",
+    0x19: "UART_DATA",
+    0x1A: "USB_INT_ST",
+    0x1B: "USB_ADDR",
+    0x1C: "UEP0_CTRL",
+    0x1D: "UEP1_CTRL",
+    0x1E: "UEP2_CTRL",
+    0x1F: "USB_LEN",
+}
 
 # Global pointer index
 GP_IDX = 1
 
 
 # ----------------------------------------------------------------------
-# CH340 processor module class
+# WCH-RISC8A (14-bit) CH340 processor module class
 #
 
 class ch340_processor_t(idaapi.processor_t):
-    # IDP id ( Numbers above 0x8000 are reserved for the third-party modules)
+    # IDP id (Numbers above 0x8000 are reserved for third-party modules)
     id = 0x8000 + 340
 
     # Processor features
     flag = PR_ASSEMBLE | PR_SEGS | PRN_HEX | PR_RNAMESOK
 
-    # Number of bits in a byte for code segments (usually 8)
-    # IDA supports values up to 32 bits
+    # Number of bits in a byte for code segments (16-bit container per 14-bit word)
     cnbits = 16
 
-    # Number of bits in a byte for non-code segments (usually 8)
-    # IDA supports values up to 32 bits
+    # Number of bits in a byte for non-code segments
     dnbits = 8
 
-    # short processor names
-    # Each name should be shorter than 9 characters
+    # Short processor names (< 9 chars)
     psnames = ['ch340']
 
-    # long processor names
-    # No restriction on name lengthes.
-    plnames = ['W.CH340 (little endian)']
+    # Long processor names
+    plnames = ['WCH-RISC8A / CH340 (14-bit, little endian)']
 
-    # size of a segment register in bytes
+    # Size of a segment register in bytes
     segreg_size = 0
 
     # icode of the first instruction
     instruc_start = 0
 
-    #
-    # Number of digits in floating numbers after the decimal point.
-    # If an element of this array equals 0, then the corresponding
-    # floating point data is not used for the processor.
-    # This array is used to align numbers in the output.
-    #   real_width[0] - number of digits for short floats (only PDP-11 has them)
-    #   real_width[1] - number of digits for "float"
-    #   real_width[2] - number of digits for "double"
-    #   real_width[3] - number of digits for "long double"
-    # Example: IBM PC module has { 0,7,15,19 }
-    #
-    # (optional)
     real_width = (0, 7, 15, 0)
 
-    # only one assembler is supported
     assembler = {
-        # flag
         'flag': ASH_HEXF3 | ASD_DECF0 | AS_UNEQU | AS_COLON | ASB_BINF0 | AS_N2CHR,
-
-        # user defined flags (local only for IDP) (optional)
         'uflag': 0,
-
-        # Assembler name (displayed in menus)
-        'name': "W.CH340 (little endian)",
-
-        # array of automatically generated header lines they appear at the start of disassembled text (optional)
-        'header': [".CH340"],
-
-        # org directive
-        'origin': ".org",
-
-        # end directive
-        'end': ".end",
-
-        # comment string (see also cmnt2)
-        'cmnt': "#",
-
-        # ASCII string delimiter
+        'name': "WCH-RISC8A (little endian)",
+        'header': [".WCH_RISC8A"],
+        'origin': "ORG",
+        'end': "END",
+        'cmnt': ";",
         'ascsep': "\"",
-
-        # ASCII char constant delimiter
         'accsep': "'",
-
-        # ASCII special chars (they can't appear in character and ascii constants)
         'esccodes': "\"'",
-
-        #
-        #   Data representation (db,dw,...):
-        #
-        # ASCII string directive
         'a_ascii': ".ascii",
-
-        # byte directive
-        'a_byte': ".byte",
-
-        # word directive
-        'a_word': ".word",
-
-        # remove if not allowed
+        'a_byte': "DB",
+        'a_word': "DW",
         'a_dword': ".dword",
-
-        # float; 4bytes; remove if not allowed
         'a_float': ".float",
-
-        # double; 8bytes; NULL if not allowed
         'a_double': ".double",
-
-        # array keyword. the following
-        # sequences may appear:
-        #   #h - header
-        #   #d - size
-        #   #v - value
-        #   #s(b,w,l,q,f,d,o) - size specifiers
-        #                       for byte,word,
-        #                           dword,qword,
-        #                           float,double,oword
         'a_dups': "#d dup(#v)",
-
-        # uninitialized data directive (should include '%s' for the size of data)
         'a_bss': "%s dup ?",
-
-        # 'equ' Used if AS_UNEQU is set (optional)
-        'a_equ': ".equ",
-
-        # 'seg ' prefix (example: push seg seg001)
+        'a_equ': "EQU",
         'a_seg': "seg",
-
-        #
-        # translation to use in character and string constants.
-        # usually 1:1, i.e. trivial translation
-        # If specified, must be 256 chars long
-        # (optional)
-        #   'XlatAsciiOutput': "".join([chr(x) for x in range(256)]),
-
-        # current IP (instruction pointer) symbol in assembler
         'a_curip': "$",
-
-        # "public" name keyword. NULL-gen default, ""-do not generate
         'a_public': "public",
-
-        # "weak"    name keyword. NULL-gen default, ""-do not generate
         'a_weak': ".weak",
-
-        # "extrn" name keyword
         'a_extrn': "extrn",
-
-        # "comm" (communal variable)
         'a_comdef': "",
-
-        # "align" keyword
         'a_align': ".align",
-
-        # Left and right braces used in complex expressions
         'lbrace': "(",
         'rbrace': ")",
-
-        # % mod assembler time operation
         'a_mod': "%",
-
-        # & bit and assembler time operation
         'a_band': "&",
-
-        # | bit or assembler time operation
         'a_bor': "|",
-
-        # ^ bit xor assembler time operation
         'a_xor': "^",
-
-        # ~ bit not assembler time operation
         'a_bnot': "~",
-
-        # << shift left assembler time operation
         'a_shl': "<<",
-
-        # >> shift right assembler time operation
         'a_shr': ">>",
-
-        # size of type (format string) (optional)
         'a_sizeof_fmt': ".size %s",
-
         'flag2': 0,
-
-        # comment close string (optional)
-        # this is used to denote a string which closes comments, for example, if the comments are represented with (* ... *)
-        # then cmnt = "(*" and cmnt2 = "*)"
         'cmnt2': "",
-
-        # low8 operation, should contain %s for the operand (optional fields)
         'low8': "",
         'high8': "",
         'low16': "%lo",
         'high16': "%hi",
-
-        # the include directive (format string) (optional)
-        'a_include_fmt': ".include %s",
-
-        # if a named item is a structure and displayed in the verbose (multiline) form then display the name
-        # as printf(a_strucname_fmt, typename)
-        # (for asms with type checking, e.g. tasm ideal)
-        # (optional)
+        'a_include_fmt': "INCLUDE %s",
         'a_vstruc_fmt': "",
-
-        # 3-byte data (optional)
         'a_3byte': "",
+        'a_rva': "rva",
+    }
 
-        # 'rva' keyword for image based offsets (optional)
-        # (see nalt.hpp, REFINFO_RVA)
-        'a_rva': "rva"
-    }  # Assembler
+    FL_SIGNED = 0x01
 
-    # ----------------------------------------------------------------------
-    # Special flags used by the decoder, emulator and output
-    #
-    FL_SIGNED = 0x01  # value/address is signed; output as such
-
-    # Global Pointer Node Definition
     GlobalPointerNode = None
-
-    # Global Pointer Value
     GlobalPointer = BADADDR
 
-    # ----------------------------------------------------------------------
-    # The following callbacks are optional.
-    # *** Please remove the callbacks that you don't plan to implement ***
-
     def notify_get_autocmt(self, insn):
-        """
-        Get instruction comment. 'insn' describes the instruction in question
-        @return: None or the comment string
-        """
+        if insn.itype == self.itype_cmpln:
+            eq_val = (256 - insn.Op1.value) & 0xFF
+            return "Compare A == 0x%02X (Z=1 if eq, C=1 if A >= 0x%02X)" % (eq_val, eq_val)
         if 'cmt' in self.instruc[insn.itype]:
             return self.instruc[insn.itype]['cmt']
+        return None
 
     def can_have_type(self, op):
-        """
-        Can the operand have a type as offset, segment, decimal, etc.
-        (for example, a register AX can't have a type, meaning that the user can't
-        change its representation. see bytes.hpp for information about types and flags)
-        Returns: bool
-        """
-        return True
+        return op.type != o_reg
 
-    # ----------------------------------------------------------------------
-    # Global pointer manipulations, init, save, load
+    # ------------------------------------------------------------------
+    # Global pointer manipulations
     #
 
     def notify_init(self, idp_file):
@@ -294,82 +184,47 @@ class ch340_processor_t(idaapi.processor_t):
         return 1
 
     def notify_oldfile(self, filename):
-        """An old file is loaded (already)"""
         self.GlobalPointer = self.GlobalPointerNode.altval(GP_IDX)
-        pass
 
     def notify_savebase(self):
-        """The database is being saved. Processor module should save its local data"""
         self.GlobalPointerNode.altset(GP_IDX, self.GlobalPointer)
-        pass
 
-    # ----------------------------------------------------------------------
-    # Output to screen functions
+    # ------------------------------------------------------------------
+    # Output formatting
     #
 
     def notify_out_operand(self, ctx, op):
-        """
-        Generate text representation of an instructon operand.
-        This function shouldn't change the database, flags or anything else.
-        All these actions should be performed only by the emu() function.
-        The output text is placed in the output buffer initialized with init_output_buffer()
-        This function uses out_...() functions from ua.hpp to generate the operand text
-        Returns: 1-ok, 0-operand is hidden.
-        """
         optype = op.type
-        SignedFlag = OOF_SIGNED if op.specflag1 & self.FL_SIGNED != 0 else 0
+        signed_flag = OOF_SIGNED if (op.specflag1 & self.FL_SIGNED) != 0 else 0
 
-        if optype in [o_near, o_mem]:
+        if optype == o_near:
             r = ctx.out_name_expr(op, op.addr, BADADDR)
             if not r:
                 ctx.out_tagon(COLOR_ERROR)
                 ctx.out_btoa(op.addr, 16)
                 ctx.out_tagoff(COLOR_ERROR)
                 remember_problem(PR_NONAME, ctx.insn.ea)
+        elif optype == o_mem:
+            sfr = SFR_NAMES.get(op.addr)
+            if sfr is not None:
+                ctx.out_register(sfr)
+            else:
+                ctx.out_tagon(COLOR_NUMBER)
+                ctx.out_line("0x%02X" % op.addr)
+                ctx.out_tagoff(COLOR_NUMBER)
+        elif optype == o_reg:
+            ctx.out_register(self.reg_names[op.reg])
         elif optype == o_imm:
             ctx.out_symbol('#')
-            ctx.out_value(op, OOFW_IMM | OOFW_8 | SignedFlag)
-        #       if optype == o_reg:
-        #           ctx.out_register(self.reg_names[op.reg])
-        #           if ctx.insn.itype == self.itype_jmp and get_switch_info_ex(ctx.insn.ea) == None:
-        #               JumpOff = get_first_fcref_from(ctx.insn.ea)
-        #               ctx.out_symbol(' ')
-        #               ctx.out_symbol('#')
-        #               ctx.out_symbol(' ')
-        #               r = ctx.out_name_expr(op, JumpOff, BADADDR)
-        #               if not r:
-        #                   ctx.out_tagon(COLOR_ERROR)
-        #                   ctx.out_btoa(op.addr, 16)
-        #                   ctx.out_tagoff(COLOR_ERROR)
-        #                   remember_problem(PR_NONAME, ctx.insn.ea)
-        #       elif optype == o_displ:
-        #           ctx.out_value(op, OOF_ADDR | OOFW_16 | SignedFlag)
-        #           ctx.out_symbol('(')
-        #           ctx.out_register(self.reg_names[op.reg])
-        #           ctx.out_symbol(')')
-        #           if op.specflag1 & self.FL_VAL32:
-        #               if isEnabled(op.specval) == False:
-        #                   ctx.out_symbol(' ')
-        #                   ctx.out_symbol('#')
-        #                   ctx.out_symbol(' ')
-        #                   ctx.out_btoa(op.specval, 16)
+            ctx.out_value(op, OOFW_IMM | OOFW_8 | signed_flag)
         return True
 
     def out_mnem(self, ctx):
-        postfix = ""
-        ctx.out_mnem(12, postfix)
+        ctx.out_mnem(10, "")
 
     def notify_out_insn(self, ctx):
-        """
-        Generate text representation of an instruction in 'ctx.insn' structure.
-        This function shouldn't change the database, flags or anything else.
-        All these actions should be performed only by emu() function.
-        Returns: nothing
-        """
         ctx.out_mnemonic()
-        msg("out_mnemonic()\n")
         if ctx.insn.Op1.type != o_void:
-            msg("out_one_operand(0)\n")
             ctx.out_one_operand(0)
         for i in range(1, 4):
             if ctx.insn[i].type == o_void:
@@ -377,208 +232,280 @@ class ch340_processor_t(idaapi.processor_t):
             ctx.out_symbol(',')
             ctx.out_char(' ')
             ctx.out_one_operand(i)
-        ctx.set_gen_cmt()  # generate comment at the next call to MakeLine()
+        ctx.set_gen_cmt()
         ctx.flush_outbuf()
 
-    # ----------------------------------------------------------------------
-    # Operand handling
+    # ------------------------------------------------------------------
+    # Emulator & cross-references
     #
 
-    def handle_operand(self, insn, op, isRead):
-        uFlag = get_flags(insn.ea)
-        is_offs = is_off(uFlag, op.n)
-        is_stroffs = is_stroff(uFlag, op.n)
-        dref_flag = dr_R if isRead else dr_W
-        def_arg = is_defarg(uFlag, op.n)
-        optype = op.type
-        if optype == o_near:
+    def handle_operand(self, insn, op, is_read):
+        if op.type == o_near:
             if insn.get_canon_feature() & CF_CALL:
-                XrefType = fl_CN
+                xref_type = fl_CN
             else:
-                XrefType = fl_JN
-            insn.add_cref(op.addr, op.offb, XrefType)
-
-    # ----------------------------------------------------------------------
-    # Instruction emulator
-    #
+                xref_type = fl_JN
+            insn.add_cref(op.addr, op.offb, xref_type)
 
     def notify_emu(self, insn):
-        """
-        Emulate instruction, create cross-references, plan to analyze
-        subsequent instructions, modify flags etc. Upon entrance to this function
-        all information about the instruction is in 'cmd' structure.
-        If zero is returned, the kernel will delete the instruction.
-        """
-        Feature = insn.get_canon_feature()
-        if Feature & CF_USE1:
-            self.handle_operand(insn, insn.Op1, 1)
-        if Feature & CF_CHG1:
-            self.handle_operand(insn, insn.Op1, 0)
-        if Feature & CF_USE2:
-            self.handle_operand(insn, insn.Op2, 1)
-        if Feature & CF_CHG2:
-            self.handle_operand(insn, insn.Op2, 0)
-        if Feature & CF_USE3:
-            self.handle_operand(insn, insn.Op3, 1)
-        if Feature & CF_CHG3:
-            self.handle_operand(insn, insn.Op3, 0)
-        if Feature & CF_USE4:
-            self.handle_operand(insn, insn.Op4, 1)
-        if Feature & CF_CHG4:
-            self.handle_operand(insn, insn.Op4, 0)
-        if Feature & CF_JUMP:
+        feature = insn.get_canon_feature()
+        if feature & CF_USE1:
+            self.handle_operand(insn, insn.Op1, True)
+        if feature & CF_CHG1:
+            self.handle_operand(insn, insn.Op1, False)
+        if feature & CF_USE2:
+            self.handle_operand(insn, insn.Op2, True)
+        if feature & CF_CHG2:
+            self.handle_operand(insn, insn.Op2, False)
+
+        # Computed jump via ADD PCL, F (jump tables / ROM lookup tables)
+        if (insn.itype == self.itype_add and
+                insn.Op1.type == o_mem and insn.Op1.addr == 0x02 and
+                insn.Op2.type == o_reg and insn.Op2.reg == self.ireg_F):
             remember_problem(PR_JUMP, insn.ea)
 
-        if (Feature & CF_STOP == 0):
+        # Skip instructions can jump over insn.ea + 1 (even if +1 has CF_STOP)
+        if insn.itype in self.skip_itypes:
+            add_cref(insn.ea, insn.ea + 2, fl_JN)
+
+        if (feature & CF_STOP) == 0:
             add_cref(insn.ea, insn.ea + insn.size, fl_F)
 
         return 1
 
-        # ----------------------------------------------------------------------
-        # Instruction decoder
-        #
+    # ------------------------------------------------------------------
+    # WCH-RISC8A (14-bit) instruction decoder
+    #
 
     def notify_ana(self, insn):
-        """
-        Decodes an instruction into insn.
-        Returns: insn.size (=the size of the decoded instruction) or zero
-        """
-        InstructionCode = get_16bit(insn.ea)
-        insn.size += 1
-        #        InstructionCode = insn.get_next_word()     # get_next_word() only works with 8-bit program words
-        if BITS(InstructionCode, 13, 8) == 0x00:
-            insn.itype = self.itype_movb
-            insn.Op1.value = BITS(InstructionCode, 7, 0)
-            insn.Op1.type = o_imm
-        elif BITS(InstructionCode, 13, 8) == 0x01:
-            insn.itype = self.itype_jmp
-            insn.Op1.addr = BITS(InstructionCode, 10, 0)
+        code = read_code_word(insn.ea)
+        if code & 0xC000:
+            return 0  # WCH-RISC8A instructions are strictly 14 bits wide
+
+        insn.size = 1
+        top2 = BITS(code, 13, 12)
+
+        # 1. Transfer class: 11 o kkkkkkkkkkk (JMP / CALL)
+        if top2 == 0b11:
+            insn.itype = self.itype_call if BIT(code, 11) else self.itype_jmp
             insn.Op1.type = o_near
-        elif BITS(InstructionCode, 13, 11) == 0b110:
-            insn.itype = self.itype_call_110
-            insn.Op1.addr = BITS(InstructionCode, 10, 0)
-            insn.Op1.type = o_near
-        elif BITS(InstructionCode, 13, 11) == 0b111:
-            insn.itype = self.itype_call_111
-            insn.Op1.addr = BITS(InstructionCode, 10, 0)
-            insn.Op1.type = o_near
-        elif BITS(InstructionCode, 13, 8) == 0x10:
-            insn.itype = self.itype_usbtx
-            insn.Op1.value = BITS(InstructionCode, 7, 0)
-            insn.Op1.type = o_imm
-        elif BITS(InstructionCode, 13, 0) == 0x2FA4:
-            insn.itype = self.itype_ifret_cond1
-        elif BITS(InstructionCode, 13, 0) == 0x2F24:
-            insn.itype = self.itype_ifelseret_cond2
-        else:
+            insn.Op1.addr = BITS(code, 10, 0)
+            return insn.size
+
+        # 2. Bit-oriented class: 10 oo bbb fffffff (BC / BS / BTSC / BTSS)
+        if top2 == 0b10:
+            sub = BITS(code, 11, 10)
+            insn.itype = self.bit_itypes[sub]
+            insn.Op1.type = o_mem
+            insn.Op1.dtype = dt_byte
+            insn.Op1.addr = BITS(code, 6, 0)
+            insn.Op2.type = o_imm
+            insn.Op2.dtype = dt_byte
+            insn.Op2.value = BITS(code, 9, 7)
+            return insn.size
+
+        # 3. Constant & page-relative branch class: 01 xxxx kkkkkkkk
+        if top2 == 0b01:
+            sub = BITS(code, 11, 8)
+            k = BITS(code, 7, 0)
+            if sub in self.branch_itypes:
+                insn.itype = self.branch_itypes[sub]
+                insn.Op1.type = o_near
+                insn.Op1.addr = (insn.ea & 0x700) | k
+                return insn.size
+            if sub in self.lit_itypes:
+                insn.itype = self.lit_itypes[sub]
+                insn.Op1.type = o_imm
+                insn.Op1.dtype = dt_byte
+                insn.Op1.value = k
+                return insn.size
             return 0
 
-        return insn.size
+        # 4. Control & byte-oriented class: 00 xxxx d fffffff
+        sub = BITS(code, 11, 8)
+        d = BIT(code, 7)
+        f = BITS(code, 6, 0)
 
-    # ----------------------------------------------------------------------
-    # Classes for instruction decoding
+        if sub == 0x0:
+            if d == 1:
+                insn.itype = self.itype_mova
+                insn.Op1.type = o_mem
+                insn.Op1.dtype = dt_byte
+                insn.Op1.addr = f
+                return insn.size
+            if f in self.ctrl_itypes:
+                insn.itype = self.ctrl_itypes[f]
+                return insn.size
+            return 0
+
+        if sub == 0x1:
+            if d == 1:
+                insn.itype = self.itype_clr
+                insn.Op1.type = o_mem
+                insn.Op1.dtype = dt_byte
+                insn.Op1.addr = f
+                return insn.size
+            if f == 0:
+                insn.itype = self.itype_clra
+                return insn.size
+            return 0
+
+        if sub in self.byte_itypes:
+            insn.itype = self.byte_itypes[sub]
+            insn.Op1.type = o_mem
+            insn.Op1.dtype = dt_byte
+            insn.Op1.addr = f
+            insn.Op2.type = o_reg
+            insn.Op2.reg = self.ireg_F if d else self.ireg_A
+            return insn.size
+
+        return 0
+
+    # ------------------------------------------------------------------
+    # Instruction & register tables
     #
 
     def init_instructions(self):
-
         class idef:
             def __init__(self, name, cf, comment=''):
                 self.name = name
                 self.cf = cf
                 self.comment = comment
 
-        itable = []
-        itable.append(idef('jmp', CF_USE1))
-        itable.append(idef('call_110', CF_USE1 | CF_CALL))
-        itable.append(idef('call_111', CF_USE1 | CF_CALL))
-        itable.append(idef('usbtx', CF_USE1))
-        itable.append(idef('movb', CF_USE1))
-        itable.append(idef('ifret_cond1', 0))
-        itable.append(idef('ifelseret_cond2', 0))
-        itable.append(idef('ret', CF_STOP))
+        itable = [
+            # Control class
+            idef('nop',    0,                 'No operation'),
+            idef('clrwdt', 0,                 'Clear watchdog timer'),
+            idef('sleep',  0,                 'Enter low-power sleep mode'),
+            idef('pushas', 0,                 'Push {A, Z, C} onto hardware stack'),
+            idef('popas',  0,                 'Pop {A, Z, C} from hardware stack'),
+            idef('ret',    CF_STOP,           'Return from subroutine'),
+            idef('retie',  CF_STOP,           'Return from interrupt and enable GIE'),
 
-        Instructions = []
-        i = 0
-        for x in itable:
-            d = dict(name=x.name, feature=x.cf)
-            if x.comment != None:
-                d['cmt'] = x.comment
-            Instructions.append(d)
-            setattr(self, 'itype_' + x.name, i)
-            i += 1
+            # Byte-oriented class
+            idef('clra',   0,                 'Clear accumulator A (0 -> A, 1 -> Z)'),
+            idef('clr',    CF_CHG1,           'Clear register f (0 -> f, 1 -> Z)'),
+            idef('mova',   CF_CHG1,           'Move A to register f (A -> f)'),
+            idef('mov',    CF_USE1 | CF_USE2, 'Move f to d (f -> d)'),
+            idef('inc',    CF_USE1 | CF_USE2, 'Increment f (f + 1 -> d)'),
+            idef('dec',    CF_USE1 | CF_USE2, 'Decrement f (f - 1 -> d)'),
+            idef('incsz',  CF_USE1 | CF_USE2, 'Increment f, skip next if 0'),
+            idef('decsz',  CF_USE1 | CF_USE2, 'Decrement f, skip next if 0'),
+            idef('swap',   CF_USE1 | CF_USE2, 'Swap nibbles of f'),
+            idef('and',    CF_USE1 | CF_USE2, 'A & f -> d'),
+            idef('ior',    CF_USE1 | CF_USE2, 'A | f -> d'),
+            idef('xor',    CF_USE1 | CF_USE2, 'A ^ f -> d'),
+            idef('add',    CF_USE1 | CF_USE2, 'A + f -> d'),
+            idef('sub',    CF_USE1 | CF_USE2, 'f - A -> d'),
+            idef('rcl',    CF_USE1 | CF_USE2, 'Rotate f left through carry'),
+            idef('rcr',    CF_USE1 | CF_USE2, 'Rotate f right through carry'),
 
-        # icode of the last instruction + 1
-        self.instruc_end = len(Instructions)
+            # Constant & conditional page-branch class
+            idef('retl',   CF_USE1 | CF_STOP, 'Return with literal k in A'),
+            idef('movl',   CF_USE1,           'Move literal k to A'),
+            idef('jnz',    CF_USE1,           'Jump within page if Z == 0'),
+            idef('jz',     CF_USE1,           'Jump within page if Z == 1'),
+            idef('jnc',    CF_USE1,           'Jump within page if C == 0'),
+            idef('jc',     CF_USE1,           'Jump within page if C == 1'),
+            idef('andl',   CF_USE1,           'k & A -> A'),
+            idef('iorl',   CF_USE1,           'k | A -> A'),
+            idef('xorl',   CF_USE1,           'k ^ A -> A'),
+            idef('addl',   CF_USE1,           'k + A -> A'),
+            idef('subl',   CF_USE1,           'k - A -> A'),
+            idef('cmpln',  CF_USE1,           'Compare k + A (sets Z/C, keeps A)'),
+            idef('cmpl',   CF_USE1,           'Compare k - A (sets Z/C, keeps A)'),
 
-        # Array of instructions
-        self.instruc = Instructions
+            # Bit-oriented class
+            idef('bc',     CF_CHG1 | CF_USE2, 'Clear bit b of f'),
+            idef('bs',     CF_CHG1 | CF_USE2, 'Set bit b of f'),
+            idef('btsc',   CF_USE1 | CF_USE2, 'Skip next instruction if f[b] == 0'),
+            idef('btss',   CF_USE1 | CF_USE2, 'Skip next instruction if f[b] == 1'),
 
-        # Icode of return instruction. It is ok to give any of possible return
-        # instructions
-        self.icode_return = self.itype_ret
-
-    # ----------------------------------------------------------------------
-    # Registers definition
-    #
-
-    def init_registers(self):
-        """This function parses the
-        register table and creates
-        corresponding ireg_XXX constants"""
-        # register names
-        self.reg_names = [
-            # General-Purpose Registers
-            "r0",  # aka r0
-            "r1",  # aka r1
-            "r2",
-            "r3",
-            "r4",
-            "r5",
-            "r6",
-            "r7",
-            "r8",
-            "r9",
-            "r10",
-            "r11",
-            "r12",
-            "r13",
-            "r14",
-            "r15",
-            "r16",
-            "r17",
-            "r18",
-            "r19",
-            "r20",
-            "r21",
-            "r22",
-            "r23",
-            "r24",
-            "r25",
-            "r26",
-            "r27",
-            "r28",
-            "r29",
-            "r30",
-            "r31",
-            # Fake segment registers
-            "CS",
-            "DS"
+            # Transfer class
+            idef('jmp',    CF_USE1 | CF_STOP, 'Unconditional jump to 11-bit address'),
+            idef('call',   CF_USE1 | CF_CALL, 'Call subroutine at 11-bit address'),
         ]
 
-        # Create the ireg_XXXX constants
-        for i in range(len(self.reg_names)):
-            setattr(self, 'ireg_' + self.reg_names[i], i)
+        instructions = []
+        for i, x in enumerate(itable):
+            d = {'name': x.name, 'feature': x.cf}
+            if x.comment:
+                d['cmt'] = x.comment
+            instructions.append(d)
+            setattr(self, 'itype_' + x.name, i)
 
-        # Segment register information (use virtual CS and DS registers if your
-        # processor doesn't have segment registers):
+        self.instruc_end = len(instructions)
+        self.instruc = instructions
+        self.icode_return = self.itype_ret
+
+        # Fast lookup tables for decoder & emulator
+        self.ctrl_itypes = {
+            0x00: self.itype_nop,
+            0x08: self.itype_clrwdt,
+            0x18: self.itype_sleep,
+            0x20: self.itype_pushas,
+            0x24: self.itype_popas,
+            0x28: self.itype_ret,
+            0x2C: self.itype_retie,
+        }
+        self.byte_itypes = {
+            0x2: self.itype_mov,
+            0x4: self.itype_inc,
+            0x5: self.itype_dec,
+            0x6: self.itype_incsz,
+            0x7: self.itype_decsz,
+            0x8: self.itype_swap,
+            0x9: self.itype_and,
+            0xA: self.itype_ior,
+            0xB: self.itype_xor,
+            0xC: self.itype_add,
+            0xD: self.itype_sub,
+            0xE: self.itype_rcl,
+            0xF: self.itype_rcr,
+        }
+        self.branch_itypes = {
+            0x4: self.itype_jnz,
+            0x5: self.itype_jz,
+            0x6: self.itype_jnc,
+            0x7: self.itype_jc,
+        }
+        self.lit_itypes = {
+            0x0: self.itype_retl,
+            0x2: self.itype_movl,
+            0x9: self.itype_andl,
+            0xA: self.itype_iorl,
+            0xB: self.itype_xorl,
+            0xC: self.itype_addl,
+            0xD: self.itype_subl,
+            0xE: self.itype_cmpln,
+            0xF: self.itype_cmpl,
+        }
+        self.bit_itypes = [
+            self.itype_bc,
+            self.itype_bs,
+            self.itype_btsc,
+            self.itype_btss,
+        ]
+        self.skip_itypes = {
+            self.itype_btsc,
+            self.itype_btss,
+            self.itype_incsz,
+            self.itype_decsz,
+        }
+
+    def init_registers(self):
+        self.reg_names = [
+            "A",    # Working accumulator register
+            "F",    # File register destination specifier
+            "CS",   # Virtual code segment register
+            "DS",   # Virtual data segment register
+        ]
+        for i, name in enumerate(self.reg_names):
+            setattr(self, 'ireg_' + name, i)
+
         self.reg_first_sreg = self.ireg_CS
         self.reg_last_sreg = self.ireg_DS
-
-        # You should define 2 virtual segment registers for CS and DS.
-
-        # number of CS register
         self.reg_code_sreg = self.ireg_CS
-        # number of DS register
         self.reg_data_sreg = self.ireg_DS
 
     def __init__(self):
@@ -587,8 +514,5 @@ class ch340_processor_t(idaapi.processor_t):
         self.init_registers()
 
 
-# ----------------------------------------------------------------------
-# Every processor module script must provide this function.
-# It should return a new instance of a class derived from idaapi.processor_t
 def PROCESSOR_ENTRY():
     return ch340_processor_t()
